@@ -1,0 +1,671 @@
+name: Build plugin
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '21' }
+      - name: pom
+        run: |
+          mkdir -p $(dirname ./pom.xml)
+          cat > ./pom.xml <<'END_OF_FILE'
+          <project xmlns="http://maven.apache.org/POM/4.0.0">
+            <modelVersion>4.0.0</modelVersion>
+            <groupId>smp</groupId><artifactId>StrengthSMP</artifactId><version>1.0.0</version>
+            <properties>
+              <maven.compiler.release>21</maven.compiler.release>
+              <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+            </properties>
+            <repositories>
+              <repository><id>papermc</id><url>https://repo.papermc.io/repository/maven-public/</url></repository>
+            </repositories>
+            <dependencies>
+              <dependency><groupId>io.papermc.paper</groupId><artifactId>paper-api</artifactId>
+                <version>1.21.4-R0.1-SNAPSHOT</version><scope>provided</scope></dependency>
+            </dependencies>
+            <build><finalName>StrengthSMP</finalName></build>
+          </project>
+          END_OF_FILE
+      - name: plugin.yml
+        run: |
+          mkdir -p $(dirname src/main/resources/plugin.yml)
+          cat > src/main/resources/plugin.yml <<'END_OF_FILE'
+          name: StrengthSMP
+          version: 1.0.0
+          main: smp.strength.StrengthSMP
+          api-version: '1.21'
+          commands:
+            strength:
+              description: Strength SMP commands
+              usage: /strength <status|withdraw|start|set|setclass|reroll|give|reload>
+            ultimate:
+              description: Use your ultimate
+          permissions:
+            strengthsmp.admin:
+              default: op
+          END_OF_FILE
+      - name: config.yml
+        run: |
+          mkdir -p $(dirname src/main/resources/config.yml)
+          cat > src/main/resources/config.yml <<'END_OF_FILE'
+          started: false              # set automatically by /strength start
+          starting-strength: 3
+          max-strength: 5
+          damage-per-strength: 1.2
+          lose-strength-on-non-pvp-death: true
+          max-crafted-stars: 3
+          ultimate-cooldown-seconds: 120
+          END_OF_FILE
+      - name: code part 1
+        run: |
+          mkdir -p $(dirname src/main/java/smp/strength/StrengthSMP.java)
+          cat > src/main/java/smp/strength/StrengthSMP.java <<'END_OF_FILE'
+          package smp.strength;
+
+          import io.papermc.paper.event.player.PlayerShieldDisableEvent;
+          import net.kyori.adventure.text.Component;
+          import net.kyori.adventure.text.format.NamedTextColor;
+          import org.bukkit.*;
+          import org.bukkit.attribute.Attribute;
+          import org.bukkit.attribute.AttributeInstance;
+          import org.bukkit.attribute.AttributeModifier;
+          import org.bukkit.command.Command;
+          import org.bukkit.command.CommandSender;
+          import org.bukkit.enchantments.Enchantment;
+          import org.bukkit.entity.*;
+          import org.bukkit.event.EventHandler;
+          import org.bukkit.event.EventPriority;
+          import org.bukkit.event.Listener;
+          import org.bukkit.event.block.Action;
+          import org.bukkit.event.block.BrewEvent;
+          import org.bukkit.event.enchantment.EnchantItemEvent;
+          import org.bukkit.event.entity.*;
+          import org.bukkit.event.inventory.PrepareAnvilEvent;
+          import org.bukkit.event.inventory.PrepareItemCraftEvent;
+          import org.bukkit.event.player.*;
+          import org.bukkit.inventory.EquipmentSlotGroup;
+          import org.bukkit.inventory.ItemStack;
+          import org.bukkit.inventory.PlayerInventory;
+          import org.bukkit.inventory.ShapedRecipe;
+          import org.bukkit.inventory.meta.CrossbowMeta;
+          import org.bukkit.inventory.meta.ItemMeta;
+          import org.bukkit.inventory.meta.PotionMeta;
+          import org.bukkit.persistence.PersistentDataContainer;
+          import org.bukkit.persistence.PersistentDataType;
+          import org.bukkit.plugin.java.JavaPlugin;
+          import org.bukkit.potion.PotionEffect;
+          import org.bukkit.potion.PotionEffectType;
+          import org.bukkit.util.Vector;
+
+          import java.util.*;
+          import java.util.concurrent.ThreadLocalRandom;
+
+          public final class StrengthSMP extends JavaPlugin implements Listener {
+
+              enum Spec { SWORD, AXE, BOW, SHIELD, MACE, SPEAR, ARMOR, TRIDENT, CROSSBOW }
+
+              private final Map<UUID, Long> ultimate = new HashMap<>();   // ultimate active until
+              private final Map<UUID, Long> cooldown = new HashMap<>();   // ultimate usable after
+              private final Map<UUID, Long> stunned = new HashMap<>();
+              private final Map<UUID, Long> noFall = new HashMap<>();
+              private final Map<UUID, Long> resist = new HashMap<>();     // shield passive
+              private final Map<UUID, Long> lastHit = new HashMap<>();
+              private final Map<UUID, Integer> combo = new HashMap<>();
+              private final Map<UUID, Integer> crits = new HashMap<>();
+              private final Set<World> storms = new HashSet<>();
+              private boolean extraDamage = false; // true while we deal true-fire damage
+
+              private NamespacedKey key(String name) { return new NamespacedKey(this, name); }
+
+              @Override
+              public void onEnable() {
+                  saveDefaultConfig();
+                  getServer().getPluginManager().registerEvents(this, this);
+                  addRecipes();
+                  getServer().getScheduler().runTaskTimer(this, () -> Bukkit.getOnlinePlayers().forEach(this::refresh), 5L, 5L);
+              }
+
+              // ---------- player data ----------
+              private int getInt(Player p, String k, int def) {
+                  return p.getPersistentDataContainer().getOrDefault(key(k), PersistentDataType.INTEGER, def);
+              }
+              private void setInt(Player p, String k, int v) {
+                  p.getPersistentDataContainer().set(key(k), PersistentDataType.INTEGER, v);
+              }
+              private int max() { return getConfig().getInt("max-strength", 5); }
+              private int strength(Player p) { return getInt(p, "strength", getConfig().getInt("starting-strength", 3)); }
+              private void setStrength(Player p, int v) {
+                  setInt(p, "strength", Math.max(0, Math.min(max(), v)));
+                  refresh(p);
+              }
+              private Spec spec(Player p) {
+                  String s = p.getPersistentDataContainer().get(key("spec"), PersistentDataType.STRING);
+                  return s == null ? null : Spec.valueOf(s);
+              }
+              private void setSpec(Player p, Spec s) {
+                  p.getPersistentDataContainer().set(key("spec"), PersistentDataType.STRING, s.name());
+                  ultimate.remove(p.getUniqueId());
+                  msg(p, "Your weapon is now: " + s.name(), NamedTextColor.GOLD);
+              }
+              private void reroll(Player p) {
+                  List<Spec> options = new ArrayList<>(List.of(Spec.values()));
+                  options.remove(spec(p));
+                  setSpec(p, options.get(ThreadLocalRandom.current().nextInt(options.size())));
+              }
+              private void msg(CommandSender to, String text, NamedTextColor color) {
+                  to.sendMessage(Component.text(text, color));
+              }
+              private boolean active(Map<UUID, Long> map, Entity e) {
+                  return map.getOrDefault(e.getUniqueId(), 0L) > System.currentTimeMillis();
+              }
+              private void start(Map<UUID, Long> map, Entity e, int seconds) {
+                  map.put(e.getUniqueId(), System.currentTimeMillis() + seconds * 1000L);
+              }
+              private boolean ulting(Player p, Spec s) { return spec(p) == s && active(ultimate, p); }
+
+              private static boolean matches(Spec s, Material m) {
+                  String n = m.name();
+                  return switch (s) {
+                      case SWORD -> n.endsWith("_SWORD");
+                      case AXE -> n.endsWith("_AXE");
+                      case SPEAR -> n.endsWith("_SPEAR");
+                      case BOW, SHIELD, MACE, TRIDENT, CROSSBOW -> n.equals(s.name());
+                      case ARMOR -> false;
+                  };
+              }
+              private boolean holding(Player p, Spec s) {
+                  return spec(p) == s && matches(s, p.getInventory().getItemInMainHand().getType());
+              }
+
+              // ---------- attributes and armor ----------
+              private void modifier(Player p, Attribute attribute, String name, double amount) {
+                  AttributeInstance inst = p.getAttribute(attribute);
+                  if (inst == null) return;
+                  NamespacedKey k = key(name);
+                  for (AttributeModifier m : new ArrayList<>(inst.getModifiers())) {
+                      if (!m.getKey().equals(k)) continue;
+                      if (m.getAmount() == amount) return;
+                      inst.removeModifier(m);
+                  }
+                  if (amount != 0) {
+                      inst.addModifier(new AttributeModifier(k, amount, AttributeModifier.Operation.ADD_NUMBER, EquipmentSlotGroup.ANY));
+                  }
+              }
+
+              private void refresh(Player p) {
+                  modifier(p, Attribute.ATTACK_DAMAGE, "strength", strength(p) * getConfig().getDouble("damage-per-strength", 1.2));
+                  modifier(p, Attribute.ATTACK_DAMAGE, "spear_damage", holding(p, Spec.SPEAR) ? 3 : 0);
+
+                  // Attack speed: target 1.6 for spear and trident, doubled during the sword ultimate
+                  modifier(p, Attribute.ATTACK_SPEED, "speed", 0);
+                  AttributeInstance speed = p.getAttribute(Attribute.ATTACK_SPEED);
+                  if (speed != null) {
+                      double extra = 0;
+                      if (holding(p, Spec.SPEAR) || holding(p, Spec.TRIDENT)) extra = 1.6 - speed.getValue();
+                      if (holding(p, Spec.SWORD) && active(ultimate, p)) extra = speed.getValue();
+                      if (ulting(p, Spec.MACE)) extra = 100;
+                      modifier(p, Attribute.ATTACK_SPEED, "speed", extra);
+                  }
+                  modifier(p, Attribute.KNOCKBACK_RESISTANCE, "kb", ulting(p, Spec.ARMOR) ? 1 : 0);
+                  updateArmor(p);
+              }
+
+              private ItemStack convert(ItemStack item, boolean upgrade) {
+                  if (item == null || item.getType().isAir()) return item;
+                  ItemMeta meta = item.getItemMeta();
+                  boolean tagged = meta.getPersistentDataContainer().has(key("upgraded"), PersistentDataType.BYTE);
+                  String n = item.getType().name();
+                  if (upgrade && !tagged && n.startsWith("DIAMOND_")) {
+                      meta.getPersistentDataContainer().set(key("upgraded"), PersistentDataType.BYTE, (byte) 1);
+                      item.setItemMeta(meta);
+                      return item.withType(Material.valueOf(n.replace("DIAMOND_", "NETHERITE_")));
+                  }
+                  if (!upgrade && tagged) {
+                      meta.getPersistentDataContainer().remove(key("upgraded"));
+                      item.setItemMeta(meta);
+                      return item.withType(Material.valueOf(n.replace("NETHERITE_", "DIAMOND_")));
+                  }
+                  return item;
+              }
+
+              private void updateArmor(Player p) {
+                  PlayerInventory inv = p.getInventory();
+                  boolean has = spec(p) == Spec.ARMOR;
+                  ItemStack[] armor = inv.getArmorContents();
+                  for (int i = 0; i < armor.length; i++) armor[i] = convert(armor[i], has);
+                  inv.setArmorContents(armor);
+                  ItemStack[] storage = inv.getStorageContents();
+                  for (int i = 0; i < storage.length; i++) storage[i] = convert(storage[i], false);
+                  inv.setStorageContents(storage);
+                  inv.setItemInOffHand(convert(inv.getItemInOffHand(), false));
+                  p.setItemOnCursor(convert(p.getItemOnCursor(), false));
+              }
+
+              // ---------- items and recipes ----------
+              private ItemStack custom(Material material, String id, String name, int amount) {
+                  ItemStack item = new ItemStack(material, amount);
+                  ItemMeta meta = item.getItemMeta();
+                  meta.displayName(Component.text(name, NamedTextColor.GOLD));
+                  meta.getPersistentDataContainer().set(key("item"), PersistentDataType.STRING, id);
+                  meta.setEnchantmentGlintOverride(true);
+                  item.setItemMeta(meta);
+                  return item;
+              }
+              private ItemStack craftedStar(int n) { return custom(Material.NETHER_STAR, "crafted_star", "Strength Star", n); }
+              private ItemStack star(int n) { return custom(Material.NETHER_STAR, "star", "Strength Star", n); }
+              private ItemStack rerollItem(int n) { return custom(Material.BOOK, "reroll", "Weapon Reroll", n); }
+              private String id(ItemStack item) {
+                  if (item == null || !item.hasItemMeta()) return null;
+                  return item.getItemMeta().getPersistentDataContainer().get(key("item"), PersistentDataType.STRING);
+              }
+
+              private void addRecipes() {
+                  ShapedRecipe s = new ShapedRecipe(key("star"), craftedStar(1));
+                  s.shape("GKG", "KCK", "GKG");
+                  s.setIngredient('G', Material.GOLDEN_APPLE);
+                  s.setIngredient('K', Material.TRIAL_KEY);
+                  s.setIngredient('C', Material.END_CRYSTAL);
+                  Bukkit.addRecipe(s);
+                  ShapedRecipe r = new ShapedRecipe(key("reroll"), rerollItem(1));
+                  r.shape("IGI", "GDG", "IGI");
+                  r.setIngredient('I', Material.IRON_BLOCK);
+                  r.setIngredient('G', Material.GOLD_BLOCK);
+                  r.setIngredient('D', Material.DIAMOND_BLOCK);
+                  Bukkit.addRecipe(r);
+                  ShapedRecipe a = new ShapedRecipe(key("golden_apple"), new ItemStack(Material.GOLDEN_APPLE));
+                  a.shape(" G ", "GAG", " G ");
+                  a.setIngredient('G', Material.GOLD_INGOT);
+                  a.setIngredient('A', Material.APPLE);
+                  Bukkit.addRecipe(a);
+              }
+
+              @EventHandler
+              public void onPrepareCraft(PrepareItemCraftEvent e) {
+                  for (ItemStack item : e.getInventory().getMatrix()) {
+                      if (id(item) != null) { e.getInventory().setResult(null); return; }
+                  }
+              }
+
+              @EventHandler
+              public void onUse(PlayerInteractEvent e) {
+                  if (e.getAction() != Action.RIGHT_CLICK_AIR && e.getAction() != Action.RIGHT_CLICK_BLOCK) return;
+                  ItemStack item = e.getItem();
+                  String id = id(item);
+                  if (id == null) return;
+                  e.setCancelled(true);
+                  Player p = e.getPlayer();
+                  if (id.equals("reroll")) {
+                      item.setAmount(item.getAmount() - 1);
+                      reroll(p);
+                      return;
+                  }
+                  boolean crafted = id.equals("crafted_star");
+                  if (strength(p) >= max()) { msg(p, "You are already at max strength.", NamedTextColor.RED); return; }
+                  if (crafted && getInt(p, "crafted_used", 0) >= getConfig().getInt("max-crafted-stars", 3)) {
+                      msg(p, "You've used all your crafted stars. Get the rest from kills.", NamedTextColor.RED);
+                      return;
+                  }
+                  if (crafted) setInt(p, "crafted_used", getInt(p, "crafted_used", 0) + 1);
+                  item.setAmount(item.getAmount() - 1);
+                  setStrength(p, strength(p) + 1);
+                  msg(p, "Strength is now +" + strength(p), NamedTextColor.GREEN);
+              }
+
+              // ---------- join, death ----------
+              @EventHandler
+              public void onJoin(PlayerJoinEvent e) {
+                  Player p = e.getPlayer();
+                  setInt(p, "strength", strength(p));
+                  p.discoverRecipes(List.of(key("star"), key("reroll"), key("golden_apple")));
+                  if (getConfig().getBoolean("started") && spec(p) == null) reroll(p);
+                  refresh(p);
+              }
+
+              @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+              public void onDeath(PlayerDeathEvent e) {
+                  Player victim = e.getPlayer();
+                  Player killer = victim.getKiller();
+                  ultimate.remove(victim.getUniqueId());
+                  stunned.remove(victim.getUniqueId());
+                  if (!e.getKeepInventory()) {
+                      e.getDrops().replaceAll(item -> convert(item, false));
+                  }
+                  int had = strength(victim);
+                  boolean pvp = killer != null && !killer.equals(victim);
+                  if (had <= 0 || (!pvp && !getConfig().getBoolean("lose-strength-on-non-pvp-death", true))) return;
+                  setStrength(victim, had - 1);
+                  if (!pvp) return;
+                  if (strength(killer) < max()) setStrength(killer, strength(killer) + 1);
+                  else victim.getWorld().dropItemNaturally(victim.getLocation(), star(1));
+              }
+
+              @EventHandler
+              public void onRespawn(PlayerRespawnEvent e) {
+                  getServer().getScheduler().runTask(this, () -> refresh(e.getPlayer()));
+              }
+
+              @EventHandler
+              public void onDrop(PlayerDropItemEvent e) {
+                  e.getItemDrop().setItemStack(convert(e.getItemDrop().getItemStack(), false));
+              }
+
+              // ---------- ultimates ----------
+              private void useUltimate(Player p) {
+                  Spec s = spec(p);
+                  if (s == null) { msg(p, "You don't have a weapon yet. An admin must run /strength start.", NamedTextColor.RED); return; }
+                  if (strength(p) < max()) { msg(p, "You need +" + max() + " Strength.", NamedTextColor.RED); return; }
+                  if (active(cooldown, p)) {
+                      long left = (cooldown.get(p.getUniqueId()) - System.currentTimeMillis()) / 1000 + 1;
+                      msg(p, "Cooldown: " + left + "s", NamedTextColor.RED);
+                      return;
+                  }
+          END_OF_FILE
+      - name: code part 2
+        run: |
+          mkdir -p $(dirname src/main/java/smp/strength/StrengthSMP.java)
+          cat >> src/main/java/smp/strength/StrengthSMP.java <<'END_OF_FILE'
+                  if (s != Spec.ARMOR && s != Spec.SHIELD && !holding(p, s)) {
+                      msg(p, "Hold your " + s.name().toLowerCase() + " first.", NamedTextColor.RED);
+                      return;
+                  }
+                  int seconds = switch (s) {
+                      case SWORD, AXE, SHIELD -> 15;
+                      case MACE -> 30;
+                      case ARMOR -> 25;
+                      case TRIDENT, CROSSBOW -> 20;
+                      case BOW -> 20;
+                      case SPEAR -> 5;
+                  };
+                  start(ultimate, p, seconds);
+                  start(cooldown, p, seconds + getConfig().getInt("ultimate-cooldown-seconds", 120));
+                  msg(p, s.name() + " ultimate activated!", NamedTextColor.LIGHT_PURPLE);
+                  p.getWorld().playSound(p.getLocation(), Sound.ENTITY_ENDER_DRAGON_GROWL, 0.6f, 1.4f);
+
+                  if (s == Spec.SPEAR) {
+                      p.setVelocity(p.getLocation().getDirection().multiply(2.2).setY(0.35));
+                      start(noFall, p, 5);
+                  }
+                  if (s == Spec.MACE) p.setCooldown(Material.MACE, 0);
+                  if (s == Spec.TRIDENT) {
+                      World w = p.getWorld();
+                      storms.add(w);
+                      w.setStorm(true);
+                      w.setThundering(true);
+                      getServer().getScheduler().runTaskLater(this, () -> {
+                          w.setStorm(false);
+                          w.setThundering(false);
+                          storms.remove(w);
+                      }, 20L * seconds);
+                  }
+                  refresh(p);
+              }
+
+              @Override
+              public void onDisable() {
+                  storms.forEach(w -> { w.setStorm(false); w.setThundering(false); });
+              }
+
+              @EventHandler
+              public void onSwap(PlayerSwapHandItemsEvent e) {
+                  if (!e.getPlayer().isSneaking() || spec(e.getPlayer()) == null) return;
+                  e.setCancelled(true);
+                  useUltimate(e.getPlayer());
+              }
+
+              // ---------- combat ----------
+              @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+              public void onAnyDamage(EntityDamageEvent e) {
+                  if (!(e.getEntity() instanceof Player p)) return;
+                  if (ulting(p, Spec.SHIELD)) { e.setCancelled(true); return; }
+                  if (e.getCause() == EntityDamageEvent.DamageCause.FALL && active(noFall, p)) { e.setCancelled(true); return; }
+                  if (active(resist, p)) e.setDamage(e.getDamage() * 0.75);
+              }
+
+              @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+              public void onHit(EntityDamageByEntityEvent e) {
+                  if (extraDamage || !(e.getEntity() instanceof LivingEntity victim)) return;
+                  if (e.getDamager() instanceof AbstractArrow arrow) { arrowHit(arrow, victim); return; }
+                  if (!(e.getDamager() instanceof Player p)) return;
+                  if (e.getCause() != EntityDamageEvent.DamageCause.ENTITY_ATTACK) return;
+                  Spec s = spec(p);
+                  if (s == null || !holding(p, s)) return;
+                  UUID u = p.getUniqueId();
+
+                  switch (s) {
+                      case SWORD -> {
+                          long now = System.currentTimeMillis();
+                          int hits = now - lastHit.getOrDefault(u, 0L) <= 1500 ? combo.getOrDefault(u, 0) + 1 : 1;
+                          combo.put(u, hits);
+                          lastHit.put(u, now);
+                          if (!e.isCritical() && (hits >= 4 || active(ultimate, p))) {
+                              e.setDamage(e.getDamage() * 1.5);
+                              p.getWorld().spawnParticle(Particle.CRIT, victim.getLocation().add(0, 1, 0), 20);
+                          }
+                      }
+                      case AXE -> {
+                          if (!e.isCritical()) return;
+                          if (active(ultimate, p)) e.setDamage(e.getDamage() * 2);
+                          if (crits.merge(u, 1, Integer::sum) % 5 == 0) {
+                              start(stunned, victim, 1);
+                              victim.addPotionEffect(new PotionEffect(PotionEffectType.SLOWNESS, 20, 9));
+                              victim.setVelocity(new Vector(0, -1, 0));
+                          }
+                      }
+                      case MACE -> {
+                          if (active(ultimate, p)) {
+                              if (p.getFallDistance() > 1.5f) {
+                                  getServer().getScheduler().runTask(this, () -> p.setVelocity(new Vector(0, 1.3, 0)));
+                                  start(noFall, p, 6);
+                              }
+                          } else if (p.hasCooldown(Material.MACE)) {
+                              e.setCancelled(true);
+                          } else {
+                              // applied next tick so this hit still counts
+                              getServer().getScheduler().runTask(this, () -> p.setCooldown(Material.MACE, 90 * 20));
+                          }
+                      }
+                      case TRIDENT -> {
+                          if (victim instanceof Player v && v.isBlocking()) {
+                              v.setCooldown(Material.SHIELD, 100);
+                              v.clearActiveItem();
+                          }
+                          if (active(ultimate, p) && e.isCritical()) {
+                              victim.getWorld().strikeLightningEffect(victim.getLocation());
+                              e.setDamage(e.getDamage() + 5);
+                          }
+                      }
+                      default -> { }
+                  }
+              }
+
+              // Maces outside the Mace class have the 3 minute server-wide cooldown
+              @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+              public void onMaceHit(EntityDamageByEntityEvent e) {
+                  if (!(e.getDamager() instanceof Player p) || spec(p) == Spec.MACE) return;
+                  if (p.getInventory().getItemInMainHand().getType() != Material.MACE) return;
+                  if (p.hasCooldown(Material.MACE)) e.setCancelled(true);
+                  else getServer().getScheduler().runTask(this, () -> p.setCooldown(Material.MACE, 180 * 20));
+              }
+
+              @EventHandler(ignoreCancelled = true)
+              public void onShoot(EntityShootBowEvent e) {
+                  if (!(e.getEntity() instanceof Player p) || !(e.getProjectile() instanceof AbstractArrow arrow)) return;
+                  Spec s = spec(p);
+                  if ((s != Spec.BOW && s != Spec.CROSSBOW) || e.getBow() == null || !matches(s, e.getBow().getType())) return;
+                  arrow.getPersistentDataContainer().set(key("arrow"), PersistentDataType.STRING, s.name());
+                  arrow.setPierceLevel(Math.max(1, arrow.getPierceLevel())); // goes through shields
+                  if (s == Spec.CROSSBOW && active(ultimate, p)) {
+                      arrow.setDamage(arrow.getDamage() * 2.25); // Power V strength
+                      getServer().getScheduler().runTask(this, () -> quickReload(p)); // Quick Charge V
+                  }
+              }
+
+              private void quickReload(Player p) {
+                  ItemStack item = p.getInventory().getItemInMainHand();
+                  if (item.getType() != Material.CROSSBOW || !(item.getItemMeta() instanceof CrossbowMeta meta)) return;
+                  if (meta.hasChargedProjectiles() || !p.getInventory().containsAtLeast(new ItemStack(Material.ARROW), 1)) return;
+                  p.getInventory().removeItem(new ItemStack(Material.ARROW, 1));
+                  meta.addChargedProjectile(new ItemStack(Material.ARROW));
+                  item.setItemMeta(meta);
+              }
+
+              private void arrowHit(AbstractArrow arrow, LivingEntity victim) {
+                  if (!(arrow.getShooter() instanceof Player p) || p.equals(victim)) return;
+                  String type = arrow.getPersistentDataContainer().get(key("arrow"), PersistentDataType.STRING);
+                  if ("BOW".equals(type)) {
+                      List<PotionEffectType> bad = List.of(PotionEffectType.SLOWNESS, PotionEffectType.WEAKNESS,
+                              PotionEffectType.POISON, PotionEffectType.WITHER, PotionEffectType.BLINDNESS,
+                              PotionEffectType.DARKNESS, PotionEffectType.NAUSEA, PotionEffectType.MINING_FATIGUE,
+                              PotionEffectType.LEVITATION, PotionEffectType.HUNGER);
+                      PotionEffectType effect = bad.get(ThreadLocalRandom.current().nextInt(bad.size()));
+                      int seconds = effect.equals(PotionEffectType.LEVITATION) ? 3 : 10;
+                      victim.addPotionEffect(new PotionEffect(effect, seconds * 20, 0));
+                      if (ulting(p, Spec.BOW)) {
+                          ultimate.remove(p.getUniqueId());
+                          getServer().getScheduler().runTask(this, () -> {
+                              if (!p.isOnline() || p.isDead() || victim.isDead() || !victim.getWorld().equals(p.getWorld())) return;
+                              Location a = p.getLocation();
+                              Location b = victim.getLocation();
+                              b.setDirection(a.getDirection());
+                              a.setDirection(victim.getLocation().getDirection());
+                              p.teleport(b);
+                              victim.teleport(a);
+                          });
+                      }
+                  } else if ("CROSSBOW".equals(type) && ThreadLocalRandom.current().nextBoolean()) {
+                      trueFire(victim, p);
+                  }
+              }
+
+              private void trueFire(LivingEntity victim, Player source) {
+                  for (int i = 1; i <= 5; i++) {
+                      getServer().getScheduler().runTaskLater(this, () -> {
+                          if (victim.isDead() || !victim.isValid()) return;
+                          victim.getWorld().spawnParticle(Particle.FLAME, victim.getLocation().add(0, 1, 0), 25, 0.3, 0.5, 0.3, 0.01);
+                          extraDamage = true;
+                          try { victim.damage(1.0, source); }
+                          finally { extraDamage = false; }
+                      }, 20L * i);
+                  }
+              }
+
+              @EventHandler
+              public void onShieldDisable(PlayerShieldDisableEvent e) {
+                  if (spec(e.getPlayer()) == Spec.SHIELD) start(resist, e.getPlayer(), 5);
+              }
+
+              @EventHandler
+              public void onMove(PlayerMoveEvent e) {
+                  if (!active(stunned, e.getPlayer()) || e.getTo().getY() < e.getFrom().getY()) return;
+                  if (e.getFrom().getX() == e.getTo().getX() && e.getFrom().getY() == e.getTo().getY()
+                          && e.getFrom().getZ() == e.getTo().getZ()) return;
+                  e.setCancelled(true);
+              }
+
+              @EventHandler
+              public void onEat(PlayerItemConsumeEvent e) {
+                  Player p = e.getPlayer();
+                  if (e.getItem().getType() != Material.GOLDEN_APPLE || !ulting(p, Spec.ARMOR)) return;
+                  getServer().getScheduler().runTask(this, () ->
+                          p.addPotionEffect(new PotionEffect(PotionEffectType.ABSORPTION, 120 * 20, 3)));
+              }
+
+              // ---------- restrictions ----------
+              @EventHandler(ignoreCancelled = true)
+              public void onEnchant(EnchantItemEvent e) {
+                  if (e.getItem().getType() == Material.MACE) { e.setCancelled(true); return; }
+                  e.getEnchantsToAdd().computeIfPresent(Enchantment.PROTECTION, (k, level) -> Math.min(level, 3));
+              }
+
+              @EventHandler
+              public void onAnvil(PrepareAnvilEvent e) {
+                  ItemStack out = e.getResult();
+                  if (out == null || out.getType().isAir()) return;
+                  ItemStack in = e.getInventory().getItem(0);
+                  if (out.getType() == Material.MACE && in != null && !out.getEnchantments().equals(in.getEnchantments())) {
+                      e.setResult(null);
+                  } else if (out.getEnchantmentLevel(Enchantment.PROTECTION) > 3) {
+                      out.addUnsafeEnchantment(Enchantment.PROTECTION, 3);
+                      e.setResult(out);
+                  }
+              }
+
+              @EventHandler(ignoreCancelled = true)
+              public void onBrew(BrewEvent e) {
+                  for (ItemStack item : e.getResults()) {
+                      if (item != null && item.getItemMeta() instanceof PotionMeta meta && meta.getBasePotionType() != null
+                              && meta.getBasePotionType().name().endsWith("STRENGTH")) {
+                          e.setCancelled(true);
+                          return;
+                      }
+                  }
+              }
+
+              // ---------- commands ----------
+              @Override
+              public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
+                  if (command.getName().equalsIgnoreCase("ultimate")) {
+                      if (sender instanceof Player p) useUltimate(p);
+                      return true;
+                  }
+                  String sub = args.length == 0 ? "status" : args[0].toLowerCase();
+                  if (sub.equals("status")) {
+                      if (sender instanceof Player p) {
+                          long left = Math.max(0, cooldown.getOrDefault(p.getUniqueId(), 0L) - System.currentTimeMillis()) / 1000;
+                          msg(p, "Strength +" + strength(p) + " | Weapon: " + (spec(p) == null ? "none" : spec(p).name())
+                                  + " | Cooldown: " + left + "s", NamedTextColor.GOLD);
+                      }
+                      return true;
+                  }
+                  if (sub.equals("withdraw")) {
+                      if (!(sender instanceof Player p)) return true;
+                      int n = args.length > 1 ? number(args[1]) : 1;
+                      if (n < 1 || n > strength(p)) { msg(p, "You can't withdraw that amount.", NamedTextColor.RED); return true; }
+                      setStrength(p, strength(p) - n);
+                      p.getInventory().addItem(star(n)).values()
+                              .forEach(rest -> p.getWorld().dropItemNaturally(p.getLocation(), rest));
+                      return true;
+                  }
+                  if (!sender.hasPermission("strengthsmp.admin")) { msg(sender, "No permission.", NamedTextColor.RED); return true; }
+                  switch (sub) {
+                      case "start" -> {
+                          getConfig().set("started", true);
+                          saveConfig();
+                          Bukkit.getOnlinePlayers().forEach(p -> { if (spec(p) == null) reroll(p); });
+                          msg(sender, "Strength SMP started!", NamedTextColor.GREEN);
+                      }
+                      case "reload" -> { reloadConfig(); msg(sender, "Config reloaded.", NamedTextColor.GREEN); }
+                      case "give" -> {
+                          Player t = args.length > 2 ? Bukkit.getPlayerExact(args[2]) : sender instanceof Player p ? p : null;
+                          int n = args.length > 3 ? Math.max(1, number(args[3])) : 1;
+                          if (t == null || args.length < 2) { msg(sender, "/strength give <star|reroll> [player] [amount]", NamedTextColor.RED); return true; }
+                          t.getInventory().addItem(args[1].equalsIgnoreCase("reroll") ? rerollItem(n) : star(n));
+                      }
+                      case "set", "setclass", "reroll" -> {
+                          Player t = args.length > 1 ? Bukkit.getPlayerExact(args[1]) : null;
+                          if (t == null) { msg(sender, "Player not online.", NamedTextColor.RED); return true; }
+                          if (sub.equals("reroll")) reroll(t);
+                          else if (args.length < 3) msg(sender, "Missing value.", NamedTextColor.RED);
+                          else if (sub.equals("set")) {
+                              int n = number(args[2]);
+                              if (n >= 0) setStrength(t, n);
+                          } else {
+                              try { setSpec(t, Spec.valueOf(args[2].toUpperCase())); }
+                              catch (IllegalArgumentException ex) { msg(sender, "Classes: " + Arrays.toString(Spec.values()), NamedTextColor.RED); }
+                          }
+                      }
+                      default -> msg(sender, command.getUsage(), NamedTextColor.RED);
+                  }
+                  return true;
+              }
+
+              private static int number(String s) {
+                  try { return Integer.parseInt(s); }
+                  catch (NumberFormatException e) { return -1; }
+              }
+          }
+          END_OF_FILE
+      - run: mvn -B package
+      - uses: actions/upload-artifact@v4
+        with: { name: StrengthSMP-plugin, path: target/StrengthSMP.jar }
